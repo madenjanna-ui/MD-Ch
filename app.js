@@ -33,9 +33,11 @@ function modal(title,build){$('modal-title').textContent=title;$('modal-body').r
 $('close').onclick=()=>$('modal').close();
 function mime(p){return p.match(/\.png$/i)?'image/png':p.match(/\.jpe?g$/i)?'image/jpeg':p.match(/\.gif$/i)?'image/gif':p.match(/\.webp$/i)?'image/webp':p.match(/\.svg$/i)?'image/svg+xml':'application/octet-stream'}
 function dataUrl(zip,p){const b=zip.get(p);return new Blob([b],{type:mime(p)})}
-function renderLibrary(){const q=$('search').value.toLowerCase();const list=library.filter(b=>(b.title+' '+b.author).toLowerCase().includes(q));$('books').replaceChildren();$('empty').hidden=library.length>0;for(const b of list){const row=elem('div','book'),open=elem('button','book-open'),cover=b.cover?elem('img','cover'):elem('div','cover','▤');if(b.cover){cover.src=URL.createObjectURL(b.cover);cover.onload=()=>URL.revokeObjectURL(cover.src);cover.onerror=()=>URL.revokeObjectURL(cover.src);cover.alt=''}const info=elem('div','book-info');info.append(elem('strong','',b.title),elem('small','',b.author||b.sections+' разделов'),elem('small','',b.position?'Раздел '+(b.position.index+1)+' из '+b.sections:'Ещё не начата'));open.append(cover,info);open.onclick=()=>openBook(b);row.append(open,btn('⋯',()=>bookMenu(b),'book-menu'));$('books').append(row)}if(!list.length&&library.length)$('books').append(elem('p','hint','Ничего не найдено'))}
+function renderLibrary(){const q=$('search').value.toLowerCase();const visible=library.filter(b=>!b.deletedAt);const list=visible.filter(b=>(b.title+' '+b.author).toLowerCase().includes(q));$('books').replaceChildren();$('empty').hidden=visible.length>0;for(const b of list){const row=elem('div','book'),open=elem('button','book-open'),cover=b.cover?elem('img','cover'):elem('div','cover','▤');if(b.cover){cover.src=URL.createObjectURL(b.cover);cover.onload=()=>URL.revokeObjectURL(cover.src);cover.onerror=()=>URL.revokeObjectURL(cover.src);cover.alt=''}const info=elem('div','book-info');info.append(elem('strong','',b.title),elem('small','',b.author||b.sections+' разделов'),elem('small','',b.position?'Раздел '+(b.position.index+1)+' из '+b.sections:'Ещё не начата'));open.append(cover,info);open.onclick=()=>openBook(b);row.append(open,btn('⋯',()=>bookMenu(b),'book-menu'));$('books').append(row)}if(!list.length&&visible.length)$('books').append(elem('p','hint','Ничего не найдено'))}
 async function refresh(){library=await getAll();library.sort((a,b)=>(b.updated||0)-(a.updated||0));renderLibrary()}
-function bookMenu(b){modal(b.title,body=>{body.append(btn('Открыть книгу',()=>{$('modal').close();openBook(b)}),btn('Сохранить исходный EPUB',()=>download(new Blob([b.bytes],{type:'application/epub+zip'}),b.filename)),btn('Удалить с устройства',async()=>{if(confirm('Удалить книгу и все её закладки?')){await del(b.id);$('modal').close();refresh()}}))})}
+function bookMenu(b){modal(b.title,body=>{body.append(btn('Открыть книгу',()=>{$('modal').close();openBook(b)}),btn('Сохранить книгу с пометками',()=>prepareBackup([b])),btn('Сохранить только исходный EPUB',()=>download(new Blob([b.bytes],{type:'application/epub+zip'}),b.filename)),btn('Переместить в корзину',async()=>{if(confirm('Переместить книгу в корзину? Все её пометки сохранятся.')){b.deletedAt=Date.now();await put(b);$('modal').close();await refresh();toast('Книга в корзине')} }));})}
+function showTrash(){modal('Корзина',body=>{const removed=library.filter(b=>b.deletedAt);if(!removed.length){body.append(elem('p','hint','Корзина пуста.'));return}body.append(elem('p','hint','Книги в корзине хранятся на телефоне вместе со всеми пометками.'));for(const b of removed){const row=elem('div','annotation-item');const info=elem('div','option',b.title);info.append(elem('small','',((b.annotations||[]).length)+' пометок'));row.append(info,btn('Вернуть',async()=>{delete b.deletedAt;await put(b);await refresh();showTrash();toast('Книга восстановлена')},'primary'),btn('×',async()=>{if(confirm('Удалить книгу и все её пометки навсегда? Восстановление будет возможно только из резервной копии.')){await del(b.id);await refresh();showTrash()}},'icon-btn'));body.append(row)}})}
+
 $('add').onclick=$('empty-add').onclick=()=>$('file').click();$('search').oninput=renderLibrary;
 $('file').onchange=async()=>{const files=[...$('file').files];$('file').value='';for(const f of files){try{toast('Импорт: '+f.name);const bytes=await f.arrayBuffer(),e=loadEpub(bytes);let cover=null;try{if(e.cover)cover=dataUrl(e.zip,e.cover.path)}catch{};const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random();await put({id,title:e.title,author:e.author,filename:f.name,bytes,cover,sections:e.sections.length,bookmarks:[],updated:Date.now()});toast('Книга добавлена')}catch(err){toast(err.message)}}await refresh()};
 // Read only local, non-executable formatting from EPUB style sheets.
@@ -90,8 +92,22 @@ $('appearance').onclick=()=>modal('Вид чтения',appearance);
 function download(blob,name){const a=elem('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.append(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)}
 const to64=bytes=>{let s='';const a=new Uint8Array(bytes);for(let i=0;i<a.length;i+=32768)s+=String.fromCharCode(...a.subarray(i,i+32768));return btoa(s)};
 const from64=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0)).buffer;
-$('settings').onclick=()=>modal('Настройки',body=>{appearance(body);body.append(btn('Создать резервную копию',async()=>{try{const books=(await getAll()).map(b=>({...b,cover:null,bytes:to64(b.bytes)}));download(new Blob([JSON.stringify({format:'mdch-1',settings,books})],{type:'application/json'}),'MD-Ch-backup.json');toast('Резервная копия готова')}catch(e){toast(e.message)}}),btn('Восстановить из копии',()=>$('restore').click()),elem('p','hint','Книги и закладки находятся на этом устройстве. Резервная копия поможет восстановить их после очистки данных Safari. Приложение не отправляет книги на сервер.'));});
-$('restore').onchange=async()=>{try{const file=$('restore').files[0];if(!file)return;const data=JSON.parse(await file.text());if(data.format!=='mdch-1'||!Array.isArray(data.books))throw Error('Неверный формат копии');const prepared=data.books.map(b=>{const bytes=from64(b.bytes),e=loadEpub(bytes);let cover=null;try{if(e.cover)cover=dataUrl(e.zip,e.cover.path)}catch{}return {...b,bytes,title:e.title,author:e.author,sections:e.sections.length,cover,bookmarks:Array.isArray(b.bookmarks)?b.bookmarks:[]}});if(!confirm('Восстановить '+prepared.length+' книг? Совпадающие записи будут заменены.'))return;for(const b of prepared)await put(b);if(data.settings){for(const k of ['theme','font','spacing'])if(data.settings[k]!==undefined)settings[k]=data.settings[k];apply()}await refresh();$('modal').close();toast('Библиотека восстановлена')}catch(e){toast(e.message)}finally{$('restore').value=''}};
+async function prepareBackup(selected=null){
+ try{
+  const books=(selected||await getAll()).map(b=>({...b,cover:null,bytes:to64(b.bytes)}));
+  if(!books.length){toast('Библиотека пуста');return}
+  const date=new Date(),stamp=date.toISOString().slice(0,10);
+  const name=selected?'MD-Ch-book-'+stamp+'.json':'MD-Ch-backup-'+stamp+'.json';
+  const file=new File([JSON.stringify({format:'mdch-1',settings,books,createdAt:date.toISOString()})],name,{type:'application/json'});
+  modal('Резервная копия',body=>{
+   body.append(elem('p','hint','В копии: '+books.length+' книг, все выделения, подчёркивания, комментарии, закладки и место чтения. Сохраните файл вне приложения — например, в «Файлы» или iCloud Drive.'));
+   const actions=elem('div','backup-actions');actions.append(btn('Скачать файл копии',()=>{download(file,name);toast('Сохраните файл в «Файлы»')},'primary'));
+   if(navigator.canShare?.({files:[file]}))actions.append(btn('Поделиться / сохранить в «Файлы»',async()=>{try{await navigator.share({files:[file],title:'Резервная копия MD•Ch'})}catch(e){if(e.name!=='AbortError')toast('Используйте кнопку скачивания')}},'option'));body.append(actions);
+  })
+ }catch(e){toast(e.message)}
+}
+$('settings').onclick=()=>modal('Настройки',body=>{appearance(body);body.append(btn('Создать резервную копию',()=>prepareBackup()),btn('Восстановить из копии',()=>$('restore').click()),btn('Корзина'+(library.filter(b=>b.deletedAt).length?' ('+library.filter(b=>b.deletedAt).length+')':''),showTrash),elem('p','hint','Резервная копия сохраняет книги, пометки и комментарии. Храните её в «Файлах» отдельно от приложения. При удалении приложения или очистке данных Safari без внешней копии восстановление не гарантируется.'));});
+$('restore').onchange=async()=>{try{const file=$('restore').files[0];if(!file)return;const data=JSON.parse(await file.text());if(data.format!=='mdch-1'||!Array.isArray(data.books))throw Error('Неверный формат копии');const prepared=data.books.map(b=>{const bytes=from64(b.bytes),e=loadEpub(bytes);let cover=null;try{if(e.cover)cover=dataUrl(e.zip,e.cover.path)}catch{}return {...b,bytes,title:e.title,author:e.author,sections:e.sections.length,cover,bookmarks:Array.isArray(b.bookmarks)?b.bookmarks:[],annotations:Array.isArray(b.annotations)?b.annotations:[]}});if(!confirm('Восстановить '+prepared.length+' книг? Совпадающие записи будут заменены данными из копии. Если у вас есть более новые пометки, сначала сохраните текущую библиотеку.'))return;for(const b of prepared)await put(b);if(data.settings){for(const k of ['theme','font','spacing'])if(data.settings[k]!==undefined)settings[k]=data.settings[k];apply()}await refresh();$('modal').close();toast('Библиотека восстановлена')}catch(e){toast(e.message)}finally{$('restore').value=''}};
 // Annotations use UTF-16 text offsets within the reading section, not temporary DOM IDs.
 let selectionAnchor=null,selectionTimer;
 const annotationColors=new Set(['yellow','green','pink','blue','underline','erase']);
@@ -116,13 +132,13 @@ function changeAnnotation(kind){
  const next=[];
  for(const m of annotations()){
   const overlaps=m.index===index&&m.end>a.start&&m.start<a.end;
-  const sameType=kind==='erase'||(kind==='underline'?m.kind==='underline':m.kind!=='underline');
+  const sameType=m.kind!=='comment'&&(kind==='erase'||(kind==='underline'?m.kind==='underline':m.kind!=='underline'));
   if(!overlaps||!sameType){next.push(m);continue}
   if(m.start<a.start)next.push({...m,end:a.start});
   if(m.end>a.end)next.push({...m,start:a.end});
  }
  if(kind!=='erase')next.push({...a,kind,id:crypto.randomUUID?crypto.randomUUID():String(Date.now()+Math.random())});
- active.annotations=next;hideAnnotation();paintAnnotations();savePosition();toast(kind==='erase'?'Выделение удалено':'Выделение сохранено');
+ rememberAnnotations();active.annotations=next;hideAnnotation();paintAnnotations();savePosition();toast(kind==='erase'?'Выделение удалено':'Выделение сохранено');
 }
 for(const b of $('annotation-tools').querySelectorAll('[data-color]')){
  b.addEventListener('pointerdown',e=>{e.preventDefault()});
@@ -144,7 +160,7 @@ function paintAnnotations(){
   const f=document.createDocumentFragment();
   for(let j=0;j<cuts.length-1;j++){
    const a=cuts[j],b=cuts[j+1],t=document.createTextNode(n.node.data.slice(a-n.start,b-n.start)),cover=ms.filter(m=>m.start<=a&&m.end>=b);
-   if(cover.length){const span=elem('span','md-annotation');const color=cover.filter(m=>m.kind!=='underline').pop();if(color)span.dataset.color=color.kind;if(cover.some(m=>m.kind==='underline'))span.dataset.underline='true';span.dataset.start=a;span.dataset.end=b;span.append(t);f.append(span)}else f.append(t);
+   if(cover.length){const span=elem('span','md-annotation');const color=cover.filter(m=>['yellow','green','pink','blue'].includes(m.kind)).pop();if(color)span.dataset.color=color.kind;if(cover.some(m=>m.kind==='underline'))span.dataset.underline='true';if(cover.some(m=>m.kind==='comment'))span.dataset.comment='true';span.dataset.start=a;span.dataset.end=b;span.append(t);f.append(span)}else f.append(t);
   }
   n.node.replaceWith(f);
  }
@@ -153,15 +169,34 @@ $('content').addEventListener('click',e=>{
  const img=e.target.closest('img');if(img){e.preventDefault();e.stopPropagation();openImage(img);return}
  const span=e.target.closest('.md-annotation');if(span&&!getSelection()?.toString()){
   const start=Number(span.dataset.start),end=Number(span.dataset.end);
-  const picked=annotations().find(m=>m.index===index&&m.start<=start&&m.end>=end);
+  const note=annotations().find(m=>m.kind==='comment'&&m.index===index&&m.start<=start&&m.end>=end);if(note){editComment(note,note);return}const picked=annotations().find(m=>m.index===index&&m.start<=start&&m.end>=end);
   if(picked){selectionAnchor={index,start:picked.start,end:picked.end,quote:picked.quote};$('annotation-tools').hidden=false}
  }
 },true);
+function rememberAnnotations(){if(active)active.annotationUndo=annotations().map(m=>({...m}))}
+function undoAnnotation(){if(!active||!Array.isArray(active.annotationUndo))return;active.annotations=active.annotationUndo;delete active.annotationUndo;paintAnnotations();savePosition();$('modal').close();toast('Последнее изменение отменено')}
+function editComment(anchor,existing=null){
+ if(!active||!anchor||anchor.index!==index&&!existing)return;
+ const a={index:anchor.index,start:anchor.start,end:anchor.end,quote:anchor.quote||'Выбранный текст'};
+ hideAnnotation();
+ modal(existing?'Комментарий':'Новый комментарий',body=>{
+  body.append(elem('blockquote','comment-quote',a.quote));
+  const input=elem('textarea');input.id='comment-text';input.placeholder='Напишите свою мысль…';input.maxLength=5000;input.value=existing?.comment||'';body.append(input);
+  const actions=elem('div','comment-actions');
+  if(existing)actions.append(btn('Удалить',()=>{if(!confirm('Удалить этот комментарий?'))return;rememberAnnotations();active.annotations=annotations().filter(m=>m.id!==existing.id);paintAnnotations();savePosition();$('modal').close();toast('Комментарий удалён')},'danger'));
+  actions.append(btn('Сохранить',()=>{const comment=input.value.trim();if(!comment){toast('Введите комментарий');return}rememberAnnotations();const list=annotations().slice();const edited={...a,kind:'comment',comment,id:existing?.id||(crypto.randomUUID?crypto.randomUUID():String(Date.now()+Math.random()))};const i=list.findIndex(m=>m.id===edited.id);if(i>=0)list[i]=edited;else list.push(edited);active.annotations=list;paintAnnotations();savePosition();$('modal').close();toast('Комментарий сохранён')},'primary'));body.append(actions);
+ });
+}
+$('comment-tool').addEventListener('pointerdown',e=>e.preventDefault());
+$('comment-tool').addEventListener('touchstart',e=>e.preventDefault(),{passive:false});
+$('comment-tool').addEventListener('touchend',e=>{e.preventDefault();editComment(selectionAnchor)},{passive:false});
+$('comment-tool').onclick=()=>editComment(selectionAnchor);
 function showAnnotations(body){
  const list=annotations().slice().sort((a,b)=>a.index-b.index||a.start-b.start);
- body.append(elem('h2','','Выделения'));
- if(!list.length){body.append(elem('p','hint','Выберите текст во время чтения и нажмите на цвет или подчёркивание.'));return}
- list.forEach(m=>{const row=elem('div','annotation-item');row.append(elem('span','annotation-dot '+m.kind));const b=btn(m.quote||'Выделенный текст',()=>{$('modal').close();showSection(m.index,0);requestAnimationFrame(()=>{const span=[...$('content').querySelectorAll('.md-annotation')].find(x=>Number(x.dataset.end)>m.start&&Number(x.dataset.start)<m.end);span?.scrollIntoView({block:'center'})})});b.append(elem('small','',epub.sections[m.index]?.title||'Раздел'));row.append(b,btn('×',()=>{active.annotations=annotations().filter(x=>x!==m&&!(x.id===m.id&&x.start===m.start&&x.end===m.end));savePosition();$('modal').close();$('toc').click()},'icon-btn'));body.append(row)});
+ body.append(elem('h2','','Пометки'));
+ if(Array.isArray(active.annotationUndo))body.append(btn('↶ Отменить последнее изменение',undoAnnotation));
+ if(!list.length){body.append(elem('p','hint','Выберите текст во время чтения, чтобы выделить, подчеркнуть или оставить комментарий.'));return}
+ list.forEach(m=>{const row=elem('div','annotation-item');row.append(elem('span','annotation-dot '+m.kind));const b=btn(m.quote||'Выделенный текст',()=>{$('modal').close();showSection(m.index,0);requestAnimationFrame(()=>{const span=[...$('content').querySelectorAll('.md-annotation')].find(x=>Number(x.dataset.end)>m.start&&Number(x.dataset.start)<m.end);span?.scrollIntoView({block:'center'})})});b.append(elem('small','',epub.sections[m.index]?.title||'Раздел'));if(m.kind==='comment')b.append(elem('div','annotation-comment',m.comment));row.append(b);if(m.kind==='comment')row.append(btn('✎',()=>editComment(m,m),'icon-btn'));row.append(btn('×',()=>{if(m.kind==='comment'&&!confirm('Удалить комментарий?'))return;rememberAnnotations();active.annotations=annotations().filter(x=>x!==m&&!(x.id===m.id&&x.start===m.start&&x.end===m.end));paintAnnotations();savePosition();$('modal').close();$('toc').click()},'icon-btn'));body.append(row)});
 }
 let zoom=1,baseWidth=0;
 function openImage(img){hideAnnotation();zoom=1;const viewer=$('image-viewer'),full=$('image-full');full.src=img.currentSrc||img.src;full.alt=img.alt||'Иллюстрация';full.style.width='';full.style.height='';$('image-stage').classList.remove('zoomed');if(!viewer.open)viewer.showModal();requestAnimationFrame(()=>{baseWidth=full.getBoundingClientRect().width||$('image-stage').clientWidth-16})}
