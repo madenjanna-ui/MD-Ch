@@ -38,25 +38,52 @@ async function refresh(){library=await getAll();library.sort((a,b)=>(b.updated||
 function bookMenu(b){modal(b.title,body=>{body.append(btn('Открыть книгу',()=>{$('modal').close();openBook(b)}),btn('Сохранить исходный EPUB',()=>download(new Blob([b.bytes],{type:'application/epub+zip'}),b.filename)),btn('Удалить с устройства',async()=>{if(confirm('Удалить книгу и все её закладки?')){await del(b.id);$('modal').close();refresh()}}))})}
 $('add').onclick=$('empty-add').onclick=()=>$('file').click();$('search').oninput=renderLibrary;
 $('file').onchange=async()=>{const files=[...$('file').files];$('file').value='';for(const f of files){try{toast('Импорт: '+f.name);const bytes=await f.arrayBuffer(),e=loadEpub(bytes);let cover=null;try{if(e.cover)cover=dataUrl(e.zip,e.cover.path)}catch{};const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random();await put({id,title:e.title,author:e.author,filename:f.name,bytes,cover,sections:e.sections.length,bookmarks:[],updated:Date.now()});toast('Книга добавлена')}catch(err){toast(err.message)}}await refresh()};
-const allowed=new Set('p div section article aside header footer h1 h2 h3 h4 h5 h6 span b strong i em u s del ins small sub sup mark blockquote pre code ul ol li dl dt dd table thead tbody tfoot tr td th caption br hr img a figure figcaption'.split(' '));
-function sanitized(node,path){if(node.nodeType===3)return document.createTextNode(node.textContent);if(node.nodeType!==1)return null;const tag=node.localName.toLowerCase();if(['script','style','iframe','object','embed','form','input','button','meta','link','svg','math','audio','video','noscript'].includes(tag))return null;if(!allowed.has(tag)){const frag=document.createDocumentFragment();for(const c of node.childNodes){const t=sanitized(c,path);if(t)frag.append(t)}return frag}
- const el=elem(tag);if(node.id)el.dataset.anchor=node.id;if(tag==='img'){const ref=target(path,node.getAttribute('src'));try{if(ref){const url=URL.createObjectURL(dataUrl(epub.zip,ref.path));urls.push(url);el.src=url}else return null}catch{return null}el.alt=node.getAttribute('alt')||'';el.loading='lazy'}else if(tag==='a'){const ref=target(path,node.getAttribute('href'));if(ref){el.href='#';el.onclick=e=>{e.preventDefault();jump(ref)}}else{el.removeAttribute('href')}}for(const a of ['colspan','rowspan','start']){const v=node.getAttribute(a);if(v&&/^\d+$/.test(v))el.setAttribute(a,v)}for(const c of node.childNodes){const t=sanitized(c,path);if(t)el.append(t)}return el;
+// Read only local, non-executable formatting from EPUB style sheets.
+const sourceStyles=new Map();
+function rulesFor(doc,path){
+ const key=path;
+ if(sourceStyles.has(key)) return sourceStyles.get(key);
+ const rules=[];
+ const add=css=>{try{
+   const sheet=new CSSStyleSheet();sheet.replaceSync(css);
+   for(const rule of sheet.cssRules)if(rule.selectorText&&rule.style)rules.push(rule);
+ }catch{}};
+ for(const n of doc.querySelectorAll('style,link[rel~="stylesheet"]')){
+   if(n.localName==='style')add(n.textContent);
+   else {const ref=target(path,n.getAttribute('href'));try{if(ref)add(epub.zip.str(ref.path))}catch{}}
+ }
+ sourceStyles.set(key,rules);return rules;
 }
-function part(path,start,end){const doc=html(epub.zip.str(path)),body=doc.body,range=doc.createRange();range.selectNodeContents(body);const a=start&&doc.getElementById(start),b=end&&doc.getElementById(end);if(a&&body.contains(a))range.setStartBefore(a);if(b&&body.contains(b))range.setEndBefore(b);const f=range.cloneContents(),out=elem('section','doc-part');out.dataset.path=path;for(const n of f.childNodes){const t=sanitized(n,path);if(t)out.append(t)}return out}
+function formatting(node,el,rules){
+ const props=['background-color','color','text-decoration-line','text-decoration-style','text-decoration-color','font-weight','font-style'];
+ const apply=s=>{for(const prop of props){let v=s.getPropertyValue(prop).trim();if(!v||/url\s*\(|var\s*\(|expression\s*\(|[;{}]/i.test(v))continue;if(prop==='color'||prop==='background-color'||prop==='text-decoration-color'){if(!CSS.supports('color',v))continue;if(prop==='background-color'&&/^(transparent|rgba\(0, 0, 0, 0\))$/i.test(v))continue}el.style.setProperty(prop,v)}};
+ for(const r of rules)try{if(node.matches(r.selectorText))apply(r.style)}catch{}
+ if(node.hasAttribute('style')){const temp=document.createElement('span');temp.setAttribute('style',node.getAttribute('style'));apply(temp.style)}
+ if(node.localName==='font'&&node.getAttribute('color')&&CSS.supports('color',node.getAttribute('color')))el.style.color=node.getAttribute('color');
+ // A colored highlight must remain legible in the night theme if no text color is specified.
+ if(!el.style.backgroundColor&&/^(black|#000(?:000)?|rgb\(0, 0, 0\))$/i.test(el.style.color))el.style.removeProperty('color');
+ if(el.style.backgroundColor&&!el.style.color){const v=el.style.backgroundColor;const c=document.createElement('canvas').getContext('2d');if(c){c.fillStyle=v;const rgb=c.fillStyle.match(/^#([0-9a-f]{6})$/i);if(rgb){const n=parseInt(rgb[1],16);const l=((n>>16)*.299+((n>>8)&255)*.587+(n&255)*.114);el.style.color=l>145?'#252525':'#fff'}}}
+}
+
+const allowed=new Set('p div section article aside header footer h1 h2 h3 h4 h5 h6 span b strong i em u s del ins small sub sup mark blockquote pre code ul ol li dl dt dd table thead tbody tfoot tr td th caption br hr img a figure figcaption font'.split(' '));
+function sanitized(node,path,rules=[]){if(node.nodeType===3)return document.createTextNode(node.textContent);if(node.nodeType!==1)return null;const tag=node.localName.toLowerCase();if(tag==='svg'){const img=node.querySelector('image');if(img){const temp=document.createElement('img');temp.setAttribute('src',img.getAttribute('href')||img.getAttribute('xlink:href')||'');return sanitized(temp,path,rules)}return null}if(['script','style','iframe','object','embed','form','input','button','meta','link','svg','math','audio','video','noscript'].includes(tag))return null;if(!allowed.has(tag)){const frag=document.createDocumentFragment();for(const c of node.childNodes){const t=sanitized(c,path,rules);if(t)frag.append(t)}return frag}
+ const el=elem(tag==='font'?'span':tag);formatting(node,el,rules);if(node.id)el.dataset.anchor=node.id;if(tag==='img'){const ref=target(path,node.getAttribute('src'));try{if(ref){const url=URL.createObjectURL(dataUrl(epub.zip,ref.path));urls.push(url);el.src=url}else return null}catch{return null}el.alt=node.getAttribute('alt')||'';el.loading='lazy'}else if(tag==='a'){const ref=target(path,node.getAttribute('href'));if(ref){el.href='#';el.onclick=e=>{e.preventDefault();jump(ref)}}else{el.removeAttribute('href')}}for(const a of ['colspan','rowspan','start']){const v=node.getAttribute(a);if(v&&/^\d+$/.test(v))el.setAttribute(a,v)}for(const c of node.childNodes){const t=sanitized(c,path,rules);if(t)el.append(t)}return el;
+}
+function part(path,start,end){const doc=html(epub.zip.str(path)),rules=rulesFor(doc,path),body=doc.body,range=doc.createRange();range.selectNodeContents(body);const a=start&&doc.getElementById(start),b=end&&doc.getElementById(end);if(a&&body.contains(a))range.setStartBefore(a);if(b&&body.contains(b))range.setEndBefore(b);const f=range.cloneContents(),out=elem('section','doc-part');out.dataset.path=path;for(const n of f.childNodes){const t=sanitized(n,path,rules);if(t)out.append(t)}return out}
 function release(){urls.forEach(URL.revokeObjectURL);urls=[]}
-async function openBook(b){try{epub=loadEpub(b.bytes);active=b;$('library').hidden=true;$('reader').hidden=false;$('bookName').textContent=b.title;showSection(Math.min(b.position?.index||0,epub.sections.length-1),b.position?.top||0)}catch(e){toast(e.message)}}
-function showSection(i,top=0){if(!active||i<0||i>=epub.sections.length)return;clearTimeout(timer);release();index=i;const s=epub.sections[i],n=epub.sections[i+1];$('sectionName').textContent=s.title;$('count').textContent=(i+1)+' / '+epub.sections.length;$('prev').disabled=i===0;$('next').disabled=i===epub.sections.length-1;$('content').replaceChildren();const end=n?n.index:epub.docs.length-1;for(let k=s.index;k<=end;k++){if(n&&k===n.index&&!n.target.fragment)break;const p=epub.docs[k].path;try{$('content').append(part(p,k===s.index?s.target.fragment:'',n&&k===n.index?n.target.fragment:''))}catch(err){$('content').append(elem('p','hint','Не удалось открыть раздел: '+err.message))}}$('scroll').scrollTop=top;requestAnimationFrame(()=>{$('scroll').scrollTop=top;updateProgress()});savePosition()}
+async function openBook(b){try{epub=loadEpub(b.bytes);sourceStyles.clear();active=b;$('library').hidden=true;$('reader').hidden=false;$('bookName').textContent=b.title;showSection(Math.min(b.position?.index||0,epub.sections.length-1),b.position?.top||0)}catch(e){toast(e.message)}}
+function showSection(i,top=0){if(!active||i<0||i>=epub.sections.length)return;clearTimeout(timer);hideAnnotation();release();index=i;const s=epub.sections[i],n=epub.sections[i+1];$('sectionName').textContent=s.title;$('count').textContent=(i+1)+' / '+epub.sections.length;$('prev').disabled=i===0;$('next').disabled=i===epub.sections.length-1;$('content').replaceChildren();const end=n?n.index:epub.docs.length-1;for(let k=s.index;k<=end;k++){if(n&&k===n.index&&!n.target.fragment)break;const p=epub.docs[k].path;try{$('content').append(part(p,k===s.index?s.target.fragment:'',n&&k===n.index?n.target.fragment:''))}catch(err){$('content').append(elem('p','hint','Не удалось открыть раздел: '+err.message))}}paintAnnotations();$('scroll').scrollTop=top;requestAnimationFrame(()=>{$('scroll').scrollTop=top;updateProgress()});savePosition()}
 function updateProgress(){const s=$('scroll'),max=s.scrollHeight-s.clientHeight;$('progress').firstElementChild.style.width=(max>0?100*s.scrollTop/max:100)+'%'}
 function savePosition(){if(!active)return;active.position={index,top:$('scroll').scrollTop};active.updated=Date.now();put(active).catch(e=>toast('Не удалось сохранить место чтения'))}
 $('scroll').addEventListener('scroll',()=>{updateProgress();clearTimeout(timer);timer=setTimeout(savePosition,220)},{passive:true});
 function step(delta){if(index+delta>=0&&index+delta<epub.sections.length){savePosition();showSection(index+delta)}}
 $('next').onclick=()=>step(1);$('prev').onclick=()=>step(-1);
-let gesture=null;$('scroll').addEventListener('touchstart',e=>{gesture=e.touches.length===1?{x:e.touches[0].clientX,y:e.touches[0].clientY}:null},{passive:true});$('scroll').addEventListener('touchend',e=>{if(!gesture||!e.changedTouches.length)return;const t=e.changedTouches[0],dx=t.clientX-gesture.x,dy=t.clientY-gesture.y;gesture=null;if(Math.abs(dx)>65&&Math.abs(dx)>Math.abs(dy)*1.6&&!getSelection()?.toString())step(dx<0?1:-1)},{passive:true});$('scroll').addEventListener('touchcancel',()=>gesture=null);
-document.addEventListener('keydown',e=>{if(!$('reader').hidden&&!$('modal').open&&['ArrowLeft','ArrowRight'].includes(e.key))step(e.key==='ArrowLeft'?-1:1)});
-$('back').onclick=async()=>{clearTimeout(timer);savePosition();active=null;epub=null;release();$('reader').hidden=true;$('library').hidden=false;await refresh()};
+let gesture=null;$('scroll').addEventListener('touchstart',e=>{gesture=e.touches.length===1?{x:e.touches[0].clientX,y:e.touches[0].clientY}:null},{passive:true});$('scroll').addEventListener('touchend',e=>{if(!gesture||!e.changedTouches.length)return;const t=e.changedTouches[0],dx=t.clientX-gesture.x,dy=t.clientY-gesture.y;gesture=null;if(Math.abs(dx)>65&&Math.abs(dx)>Math.abs(dy)*1.6&&!getSelection()?.toString()&&!selectionAnchor)step(dx<0?1:-1)},{passive:true});$('scroll').addEventListener('touchcancel',()=>gesture=null);
+document.addEventListener('keydown',e=>{if(!$('reader').hidden&&!$('modal').open&&!$('image-viewer').open&&['ArrowLeft','ArrowRight'].includes(e.key))step(e.key==='ArrowLeft'?-1:1)});
+$('back').onclick=async()=>{clearTimeout(timer);savePosition();hideAnnotation();active=null;epub=null;sourceStyles.clear();release();$('reader').hidden=true;$('library').hidden=false;await refresh()};
 document.addEventListener('visibilitychange',()=>{if(document.hidden)savePosition()});window.addEventListener('pagehide',savePosition);
 function jump(ref){let k=epub.docs.findIndex(d=>d.path===ref.path);if(k<0)return;let candidates=epub.sections.map((s,i)=>({s,i})).filter(x=>x.s.index<=k),chosen=candidates.filter(x=>x.s.target.path===ref.path&&x.s.target.fragment===ref.fragment).pop()||candidates.pop();if(!chosen)return;const current=[...$('content').querySelectorAll('.doc-part')].find(x=>x.dataset.path===ref.path);const match=current&&[...current.querySelectorAll('[data-anchor]')].find(x=>x.dataset.anchor===ref.fragment);if(match){match.scrollIntoView();return}showSection(chosen.i);requestAnimationFrame(()=>{const p=[...$('content').querySelectorAll('.doc-part')].find(x=>x.dataset.path===ref.path);const a=ref.fragment&&p?[...p.querySelectorAll('[data-anchor]')].find(x=>x.dataset.anchor===ref.fragment):p;a?.scrollIntoView()})}
-$('toc').onclick=()=>modal('Содержание',body=>{epub.sections.forEach((s,i)=>{const b=btn(s.title,()=>{$('modal').close();showSection(i)},'option'+(i===index?' active':''));body.append(b);for(const c of flat(s.children||[]).filter(c=>c.target)){const child=btn('↳ '+c.title,()=>{$('modal').close();showSection(i);requestAnimationFrame(()=>jump(c.target))});child.style.paddingLeft='15px';body.append(child)}});if(active.bookmarks.length){body.append(elem('h2','','Закладки'));active.bookmarks.forEach((m,i)=>{const r=elem('div','settings-row');r.append(btn(m.label,()=>{$('modal').close();showSection(m.index,m.top)}),btn('×',()=>{active.bookmarks.splice(i,1);put(active);$('modal').close();$('toc').click()},'icon-btn'));body.append(r)})}});
+$('toc').onclick=()=>modal('Содержание',body=>{epub.sections.forEach((s,i)=>{const b=btn(s.title,()=>{$('modal').close();showSection(i)},'option'+(i===index?' active':''));body.append(b);for(const c of flat(s.children||[]).filter(c=>c.target)){const child=btn('↳ '+c.title,()=>{$('modal').close();showSection(i);requestAnimationFrame(()=>jump(c.target))});child.style.paddingLeft='15px';body.append(child)}});showAnnotations(body);if(active.bookmarks.length){body.append(elem('h2','','Закладки'));active.bookmarks.forEach((m,i)=>{const r=elem('div','settings-row');r.append(btn(m.label,()=>{$('modal').close();showSection(m.index,m.top)}),btn('×',()=>{active.bookmarks.splice(i,1);put(active);$('modal').close();$('toc').click()},'icon-btn'));body.append(r)})}});
 $('mark').onclick=()=>{const selected=getSelection()?.toString().trim();const label=selected?.slice(0,100)||epub.sections[index].title;active.bookmarks.push({label,index,top:$('scroll').scrollTop});savePosition();toast('Закладка сохранена')};
 function appearance(body){const themes=elem('div','themes');for(const [value,label] of [['light','Светлая'],['sepia','Сепия'],['dark','Тёмная']])themes.append(btn(label,()=>{settings.theme=value;apply();[...themes.children].forEach(x=>x.classList.toggle('active',x.textContent===label))},settings.theme===value?'active':''));body.append(themes);for(const [key,label,min,max,step] of [['font','Размер текста',14,30,1],['spacing','Межстрочный интервал',1.2,2.1,.05]]){const row=elem('label','settings-row'),input=elem('input');input.type='range';input.min=min;input.max=max;input.step=step;input.value=settings[key];row.append(elem('span','',label),input);input.oninput=()=>{settings[key]=Number(input.value);apply()};body.append(row)}}
 $('appearance').onclick=()=>modal('Вид чтения',appearance);
@@ -65,6 +92,83 @@ const to64=bytes=>{let s='';const a=new Uint8Array(bytes);for(let i=0;i<a.length
 const from64=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0)).buffer;
 $('settings').onclick=()=>modal('Настройки',body=>{appearance(body);body.append(btn('Создать резервную копию',async()=>{try{const books=(await getAll()).map(b=>({...b,cover:null,bytes:to64(b.bytes)}));download(new Blob([JSON.stringify({format:'mdch-1',settings,books})],{type:'application/json'}),'MD-Ch-backup.json');toast('Резервная копия готова')}catch(e){toast(e.message)}}),btn('Восстановить из копии',()=>$('restore').click()),elem('p','hint','Книги и закладки находятся на этом устройстве. Резервная копия поможет восстановить их после очистки данных Safari. Приложение не отправляет книги на сервер.'));});
 $('restore').onchange=async()=>{try{const file=$('restore').files[0];if(!file)return;const data=JSON.parse(await file.text());if(data.format!=='mdch-1'||!Array.isArray(data.books))throw Error('Неверный формат копии');const prepared=data.books.map(b=>{const bytes=from64(b.bytes),e=loadEpub(bytes);let cover=null;try{if(e.cover)cover=dataUrl(e.zip,e.cover.path)}catch{}return {...b,bytes,title:e.title,author:e.author,sections:e.sections.length,cover,bookmarks:Array.isArray(b.bookmarks)?b.bookmarks:[]}});if(!confirm('Восстановить '+prepared.length+' книг? Совпадающие записи будут заменены.'))return;for(const b of prepared)await put(b);if(data.settings){for(const k of ['theme','font','spacing'])if(data.settings[k]!==undefined)settings[k]=data.settings[k];apply()}await refresh();$('modal').close();toast('Библиотека восстановлена')}catch(e){toast(e.message)}finally{$('restore').value=''}};
+// Annotations use UTF-16 text offsets within the reading section, not temporary DOM IDs.
+let selectionAnchor=null,selectionTimer;
+const annotationColors=new Set(['yellow','green','pink','blue','underline','erase']);
+function captureSelection(){
+ if(!active||$('reader').hidden||$('modal').open||$('image-viewer').open)return;
+ const sel=getSelection(),root=$('content');
+ if(!sel||sel.isCollapsed||!sel.rangeCount){return}
+ const r=sel.getRangeAt(0);
+ if(!root.contains(r.startContainer)||!root.contains(r.endContainer)||!r.toString().trim())return;
+ const before=document.createRange();before.selectNodeContents(root);before.setEnd(r.startContainer,r.startOffset);
+ const start=before.toString().length,end=start+r.toString().length;
+ selectionAnchor={index,start,end,quote:r.toString().trim().slice(0,180)};
+ $('annotation-tools').hidden=false;
+}
+document.addEventListener('selectionchange',()=>{clearTimeout(selectionTimer);selectionTimer=setTimeout(captureSelection,80)});
+$('scroll').addEventListener('touchend',()=>setTimeout(captureSelection,180),{passive:true});
+function hideAnnotation(clear=true){clearTimeout(selectionTimer);selectionAnchor=null;$('annotation-tools').hidden=true;if(clear)getSelection()?.removeAllRanges()}
+$('annotation-close').onclick=()=>hideAnnotation();
+function annotations(){return Array.isArray(active?.annotations)?active.annotations:[]}
+function changeAnnotation(kind){
+ const a=selectionAnchor;if(!active||!a||a.index!==index||!annotationColors.has(kind))return;
+ const next=[];
+ for(const m of annotations()){
+  const overlaps=m.index===index&&m.end>a.start&&m.start<a.end;
+  const sameType=kind==='erase'||(kind==='underline'?m.kind==='underline':m.kind!=='underline');
+  if(!overlaps||!sameType){next.push(m);continue}
+  if(m.start<a.start)next.push({...m,end:a.start});
+  if(m.end>a.end)next.push({...m,start:a.end});
+ }
+ if(kind!=='erase')next.push({...a,kind,id:crypto.randomUUID?crypto.randomUUID():String(Date.now()+Math.random())});
+ active.annotations=next;hideAnnotation();paintAnnotations();savePosition();toast(kind==='erase'?'Выделение удалено':'Выделение сохранено');
+}
+for(const b of $('annotation-tools').querySelectorAll('[data-color]')){
+ b.addEventListener('pointerdown',e=>{e.preventDefault()});
+ b.addEventListener('touchstart',e=>e.preventDefault(),{passive:false});
+ b.addEventListener('touchend',e=>{e.preventDefault();changeAnnotation(b.dataset.color)},{passive:false});
+ b.onclick=()=>changeAnnotation(b.dataset.color);
+}
+function paintAnnotations(){
+ const root=$('content');
+ for(const n of root.querySelectorAll('.md-annotation'))n.replaceWith(...n.childNodes);
+ root.normalize();
+ const marks=annotations().filter(m=>m.index===index&&m.end>m.start);
+ if(!marks.length)return;
+ const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);const nodes=[];let offset=0,node;
+ while(node=walker.nextNode()){nodes.push({node,start:offset,end:offset+node.length});offset+=node.length}
+ for(const n of nodes){
+  const ms=marks.filter(m=>m.end>n.start&&m.start<n.end);if(!ms.length)continue;
+  const cuts=[...new Set([n.start,n.end,...ms.flatMap(m=>[Math.max(n.start,m.start),Math.min(n.end,m.end)])])].sort((a,b)=>a-b);
+  const f=document.createDocumentFragment();
+  for(let j=0;j<cuts.length-1;j++){
+   const a=cuts[j],b=cuts[j+1],t=document.createTextNode(n.node.data.slice(a-n.start,b-n.start)),cover=ms.filter(m=>m.start<=a&&m.end>=b);
+   if(cover.length){const span=elem('span','md-annotation');const color=cover.filter(m=>m.kind!=='underline').pop();if(color)span.dataset.color=color.kind;if(cover.some(m=>m.kind==='underline'))span.dataset.underline='true';span.dataset.start=a;span.dataset.end=b;span.append(t);f.append(span)}else f.append(t);
+  }
+  n.node.replaceWith(f);
+ }
+}
+$('content').addEventListener('click',e=>{
+ const img=e.target.closest('img');if(img){e.preventDefault();e.stopPropagation();openImage(img);return}
+ const span=e.target.closest('.md-annotation');if(span&&!getSelection()?.toString()){
+  const start=Number(span.dataset.start),end=Number(span.dataset.end);
+  const picked=annotations().find(m=>m.index===index&&m.start<=start&&m.end>=end);
+  if(picked){selectionAnchor={index,start:picked.start,end:picked.end,quote:picked.quote};$('annotation-tools').hidden=false}
+ }
+},true);
+function showAnnotations(body){
+ const list=annotations().slice().sort((a,b)=>a.index-b.index||a.start-b.start);
+ body.append(elem('h2','','Выделения'));
+ if(!list.length){body.append(elem('p','hint','Выберите текст во время чтения и нажмите на цвет или подчёркивание.'));return}
+ list.forEach(m=>{const row=elem('div','annotation-item');row.append(elem('span','annotation-dot '+m.kind));const b=btn(m.quote||'Выделенный текст',()=>{$('modal').close();showSection(m.index,0);requestAnimationFrame(()=>{const span=[...$('content').querySelectorAll('.md-annotation')].find(x=>Number(x.dataset.end)>m.start&&Number(x.dataset.start)<m.end);span?.scrollIntoView({block:'center'})})});b.append(elem('small','',epub.sections[m.index]?.title||'Раздел'));row.append(b,btn('×',()=>{active.annotations=annotations().filter(x=>x!==m&&!(x.id===m.id&&x.start===m.start&&x.end===m.end));savePosition();$('modal').close();$('toc').click()},'icon-btn'));body.append(row)});
+}
+let zoom=1,baseWidth=0;
+function openImage(img){hideAnnotation();zoom=1;const viewer=$('image-viewer'),full=$('image-full');full.src=img.currentSrc||img.src;full.alt=img.alt||'Иллюстрация';full.style.width='';full.style.height='';$('image-stage').classList.remove('zoomed');if(!viewer.open)viewer.showModal();requestAnimationFrame(()=>{baseWidth=full.getBoundingClientRect().width||$('image-stage').clientWidth-16})}
+function imageZoom(delta){const img=$('image-full'),stage=$('image-stage');if(!baseWidth)baseWidth=img.getBoundingClientRect().width||stage.clientWidth-16;zoom=Math.min(4,Math.max(1,zoom+delta));stage.classList.toggle('zoomed',zoom>1);img.style.width=zoom>1?Math.round(baseWidth*zoom)+'px':'';img.style.height='';if(zoom===1){stage.scrollTop=0;stage.scrollLeft=0}}
+$('image-close').onclick=()=>$('image-viewer').close();$('zoom-in').onclick=()=>imageZoom(.5);$('zoom-out').onclick=()=>imageZoom(-.5);
+$('image-viewer').addEventListener('close',()=>{$('image-full').removeAttribute('src');zoom=1;baseWidth=0});
+
 if(matchMedia('(display-mode: standalone)').matches||navigator.standalone)$('install').hidden=true;
 if('serviceWorker'in navigator){navigator.serviceWorker.register('./sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{$('offline').textContent='Готово к чтению без интернета';$('offline').classList.add('ready');navigator.storage?.persist?.().catch(()=>{})}).catch(()=>{$('offline').textContent='Офлайн недоступен: откройте приложение по HTTPS'})}else $('offline').textContent='Офлайн требует установки с HTTPS';
 refresh().catch(e=>toast('Ошибка локального хранилища: '+e.message));
